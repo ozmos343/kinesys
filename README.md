@@ -157,3 +157,9 @@ is named `build:client`). `vercel.json` sets
 CNAME `kinesys` → `6baf1cdfbf44058a.vercel-dns-017.com.` on Porkbun
 (verified via `vercel domains verify`; project side already
 verified). Nameservers stay Porkbun — do not switch them.
+
+---
+
+## license
+
+wtfpl v2 — see `LICENSE`.
