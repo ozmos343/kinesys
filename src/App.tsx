@@ -120,6 +120,27 @@ interface PlaybookEntry {
   layout?: SectionLayout;
 }
 
+// One message in the builder chat (POST /builder/chat on the
+// service). The client keeps the history; the endpoint stays
+// stateless, so the full history goes out on every turn.
+interface BuilderChatMsg {
+  role: "user" | "assistant";
+  content: string;
+}
+
+// The latest draft the builder returned: the DSL text, its
+// validation verdict, and whether it has been applied to the
+// playbook yet.
+interface BuilderDraft {
+  dsl: string;
+  valid: boolean;
+  errors: string[];
+  warnings: string[];
+  model: string;
+  attempts: number;
+  applied: boolean;
+}
+
 // One strategy file open in the DSL studio beside the main file. The
 // main file itself isn't an IdeFile: it stays bound to whatever is
 // loaded on the stage (its text is the dslDraft / currentDsl pair).
@@ -805,6 +826,35 @@ function loadYouTubeApi(): Promise<boolean> {
 }
 
 // ---------------------------------------------------------------------------
+// The kinesys service: where ?job= songs come from
+// ---------------------------------------------------------------------------
+// A fresh upload opens straight into the playbook composer: the upload
+// page links here with ?job=<id> once the timings are ready, and the
+// song — audio + timings + alignment from that job — loads from the
+// service, not the build-time catalog. The base is overridable
+// (?service=) for local testing; the default is the live box.
+const SERVICE_BASE_DEFAULT = "https://api.casuconsulto.click:8001";
+function serviceBase(): string {
+  if (typeof window === "undefined") return SERVICE_BASE_DEFAULT;
+  const q = new URLSearchParams(window.location.search);
+  return q.get("service") || SERVICE_BASE_DEFAULT;
+}
+async function fetchServiceSong(jobId: string): Promise<Song> {
+  const res = await fetch(
+    `${serviceBase()}/jobs/${encodeURIComponent(jobId)}/song`,
+  );
+  if (res.status === 409) {
+    // Timings or alignment not ready yet: the caller polls.
+    const err = new Error("not ready yet") as Error & { status?: number };
+    err.status = 409;
+    throw err;
+  }
+  if (!res.ok)
+    throw new Error(`service returned ${res.status} for job ${jobId}`);
+  return (await res.json()) as Song;
+}
+
+// ---------------------------------------------------------------------------
 // Layout variant
 // ---------------------------------------------------------------------------
 
@@ -904,9 +954,50 @@ export function App() {
 
   // -- playbook state --------------------------------------------------------
   const [songId, setSongId] = useState<string>(SONGS[0]!.id);
+  // My songs (the build-time catalog) are hidden by default: the
+  // playground is public, and the catalog is oz's own songs. One
+  // reveal control shows them; the choice persists in localStorage so
+  // it only needs one tap. ?job= uploads are never hidden — they arrive
+  // by direct link and sit ahead of the catalog either way.
+  const [mySongsRevealed, setMySongsRevealed] = useState<boolean>(() => {
+    if (typeof window === "undefined") return false;
+    try {
+      return window.localStorage.getItem("kinesys:show-my-songs") === "1";
+    } catch {
+      return false;
+    }
+  });
+  const toggleMySongs = (next: boolean) => {
+    setMySongsRevealed(next);
+    try {
+      window.localStorage.setItem(
+        "kinesys:show-my-songs",
+        next ? "1" : "0",
+      );
+    } catch {
+      // Private mode and the like: the reveal just doesn't persist.
+    }
+  };
+  // Songs loaded at runtime from the kinesys service (?job=<id>): a
+  // fresh upload's timings, not part of the build-time catalog. They
+  // sit ahead of the catalog in lookup and in the picker.
+  const [extraSongs, setExtraSongs] = useState<Song[]>([]);
   const [entries, setEntries] = useState<PlaybookEntry[]>([]);
   const [playbookName, setPlaybookName] = useState("Untitled playbook");
   const [loadedPlaybookId, setLoadedPlaybookId] = useState<number | null>(null);
+  // -- builder chat ----------------------------------------------------------
+  // The conversational builder (POST /builder/chat on the service):
+  // the user describes a vibe, the service drafts a full playbook
+  // for the song on stage, and Apply loads it onto the stage. The
+  // client keeps the history; the endpoint stays stateless. Applying
+  // replaces the current sections — same as pressing Load on a DSL
+  // file — so the panel says so.
+  const [builderMsgs, setBuilderMsgs] = useState<BuilderChatMsg[]>([]);
+  const [builderInput, setBuilderInput] = useState("");
+  const [builderBusy, setBuilderBusy] = useState(false);
+  const [builderError, setBuilderError] = useState<string | null>(null);
+  const [builderDraft, setBuilderDraft] = useState<BuilderDraft | null>(null);
+  const [builderDraftOpen, setBuilderDraftOpen] = useState(false);
   const [pbError, setPbError] = useState<string | null>(null);
   const [editingEntryId, setEditingEntryId] = useState<string | null>(null);
   const [phraseIdx, setPhraseIdx] = useState(-1);
@@ -994,10 +1085,32 @@ export function App() {
     return null;
   };
 
-  const song = useMemo<Song>(
-    () => SONGS.find((s) => s.id === songId) ?? SONGS[0]!,
-    [songId],
+  const allSongs = useMemo<Song[]>(
+    () => [...extraSongs, ...SONGS],
+    [extraSongs],
   );
+
+  const song = useMemo<Song>(
+    () => allSongs.find((s) => s.id === songId) ?? allSongs[0]!,
+    [songId, allSongs],
+  );
+
+  // What the song picker lists: ?job= uploads always, plus the catalog
+  // only once my songs are revealed. The song on stage is always listed
+  // too, so hiding the catalog mid-compose never strands it with no
+  // matching picker option.
+  const pickerSongs = useMemo<Song[]>(() => {
+    const list = [...extraSongs];
+    if (mySongsRevealed) {
+      list.push(...SONGS);
+    } else if (
+      song &&
+      !extraSongs.some((s) => s.id === song.id)
+    ) {
+      list.push(song);
+    }
+    return list;
+  }, [extraSongs, mySongsRevealed, song]);
 
   // A window of the current phrase (up to 6 lines around the sung line),
   // used only when the display amount is set to "phrase" — a whole verse
@@ -1497,6 +1610,37 @@ export function App() {
     [],
   );
 
+  // -- uploaded-audio clock (service songs) ----------------------------------
+  // A service song has no YouTube video: its audio plays from a hidden
+  // <audio> element pointed at the service, and — like the YouTube
+  // player — while it plays, its current time IS the playhead, so the
+  // stage and the song can't drift apart. Otherwise the silent clock
+  // runs, exactly as for catalog songs without a video.
+  const audioElRef = useRef<HTMLAudioElement | null>(null);
+  const audioSrcRef = useRef<string | null>(null);
+  const audioDriveClock = useCallback(
+    () =>
+      audioSrcRef.current !== null &&
+      audioSrcRef.current === (songRef.current.audioUrl ?? null) &&
+      !!audioElRef.current &&
+      !audioElRef.current.paused &&
+      audioElRef.current.readyState >= 2,
+    [],
+  );
+  const audioSeek = useCallback((t: number) => {
+    const el = audioElRef.current;
+    if (
+      !el ||
+      audioSrcRef.current !== (songRef.current.audioUrl ?? null)
+    )
+      return;
+    try {
+      el.currentTime = Math.max(0, t);
+    } catch {
+      // element not ready: the silent clock carries on
+    }
+  }, []);
+
   // Create the player once; re-cue it when the song changes.
   useEffect(() => {
     const vid = song.youtubeId;
@@ -1601,32 +1745,117 @@ export function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [mode, songId]);
 
-  // Transport intent drives the player: play/pause follow the
-  // playground's state, and leaving playbook mode silences it.
+  // Point the hidden audio element at the current song's upload, or
+  // silence it when the song has no upload audio. The YouTube effect
+  // above owns audioStatus for video songs; this one only touches the
+  // status for upload-audio songs, so the two never clobber each other.
+  useEffect(() => {
+    const el = audioElRef.current;
+    if (!el) return;
+    const url = song.audioUrl ?? null;
+    if (url && audioSrcRef.current !== url) {
+      audioSrcRef.current = url;
+      setAudioStatus("loading");
+      el.src = url;
+      el.load();
+      try {
+        el.playbackRate = speedRef.current;
+      } catch {
+        // not ready yet: the rate applies on play
+      }
+    } else if (!url && audioSrcRef.current !== null) {
+      audioSrcRef.current = null;
+      try {
+        el.pause();
+      } catch {
+        // already gone
+      }
+      el.removeAttribute("src");
+      el.load();
+      if (!song.youtubeId) setAudioStatus("off");
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [song.audioUrl]);
+
+  // Upload-audio status from the element itself: loading while the
+  // upload streams in, ready when it can play, error when it can't.
+  useEffect(() => {
+    const el = audioElRef.current;
+    if (!el) return;
+    const onCanPlay = () => {
+      if (audioSrcRef.current) setAudioStatus("ready");
+    };
+    const onError = () => {
+      if (audioSrcRef.current) setAudioStatus("error");
+    };
+    const onLoadStart = () => {
+      if (audioSrcRef.current) setAudioStatus("loading");
+    };
+    el.addEventListener("canplay", onCanPlay);
+    el.addEventListener("error", onError);
+    el.addEventListener("loadstart", onLoadStart);
+    return () => {
+      el.removeEventListener("canplay", onCanPlay);
+      el.removeEventListener("error", onError);
+      el.removeEventListener("loadstart", onLoadStart);
+    };
+  }, []);
+
+  // Transport intent drives the players: play/pause follow the
+  // playground's state, and leaving playbook mode silences them.
   useEffect(() => {
     const p = ytPlayerRef.current;
-    if (!p || !ytReadyRef.current) return;
-    try {
-      if (
-        mode !== "playbook" ||
-        ytVideoRef.current !== (songRef.current.youtubeId ?? null)
-      )
-        p.pauseVideo();
-      else if (playing) {
-        p.setPlaybackRate(speedRef.current);
-        p.playVideo();
-      } else p.pauseVideo();
-    } catch {
-      // player not actually ready: ignore, state stays consistent
+    if (p && ytReadyRef.current) {
+      try {
+        if (
+          mode !== "playbook" ||
+          ytVideoRef.current !== (songRef.current.youtubeId ?? null)
+        )
+          p.pauseVideo();
+        else if (playing) {
+          p.setPlaybackRate(speedRef.current);
+          p.playVideo();
+        } else p.pauseVideo();
+      } catch {
+        // player not actually ready: ignore, state stays consistent
+      }
+    }
+    // Uploaded audio follows the same transport intent. A rejected
+    // play() is an autoplay block — the silent clock runs until the
+    // user presses play, same as the YouTube path.
+    const el = audioElRef.current;
+    if (
+      el &&
+      audioSrcRef.current !== null &&
+      audioSrcRef.current === (songRef.current.audioUrl ?? null)
+    ) {
+      try {
+        if (mode !== "playbook") el.pause();
+        else if (playing) {
+          el.playbackRate = speedRef.current;
+          void el.play().catch(() => undefined);
+        } else el.pause();
+      } catch {
+        // element gone: ignore
+      }
     }
   }, [playing, mode]);
 
   useEffect(() => {
-    if (!ytReadyRef.current) return;
-    try {
-      ytPlayerRef.current?.setPlaybackRate(speed);
-    } catch {
-      // no player: the rate applies when it is created
+    if (ytReadyRef.current) {
+      try {
+        ytPlayerRef.current?.setPlaybackRate(speed);
+      } catch {
+        // no player: the rate applies when it is created
+      }
+    }
+    const el = audioElRef.current;
+    if (el) {
+      try {
+        el.playbackRate = speed;
+      } catch {
+        // element gone: ignore
+      }
     }
   }, [speed]);
 
@@ -2518,6 +2747,15 @@ export function App() {
         } catch {
           // player hiccup: keep the integrated clock this frame
         }
+      } else if (modeRef.current === "playbook" && audioDriveClock()) {
+        // Same deal for an upload's audio: while the <audio> element
+        // plays, its current time IS the playhead.
+        try {
+          const at = audioElRef.current?.currentTime;
+          if (typeof at === "number" && Number.isFinite(at) && at >= 0) t = at;
+        } catch {
+          // element hiccup: keep the integrated clock this frame
+        }
       }
       let wrapped = false;
       // Section loop first: wrap the playhead back to the range's
@@ -2540,7 +2778,10 @@ export function App() {
         }
       }
       // A wrap moves the audio with the playhead.
-      if (wrapped) ytSeek(t);
+      if (wrapped) {
+        ytSeek(t);
+        audioSeek(t);
+      }
       const prevLine = curLineRef.current;
       const prevEntry = activeEntryRef.current;
       timeRef.current = t;
@@ -2607,6 +2848,7 @@ export function App() {
     const prevEntry = activeEntryRef.current;
     timeRef.current = v;
     ytSeek(v);
+    audioSeek(v);
     if (mode === "playbook") syncPlaybookAt(v);
     const stale =
       mode === "playbook" &&
@@ -3489,6 +3731,114 @@ export function App() {
     setActiveEntryId(null);
   };
 
+  // -- service job (?job=<id>) -------------------------------------------------
+  // A fresh upload opens straight into the playbook composer: the
+  // upload page links here with ?job=<id> once the timings are ready
+  // (timeline stage 3), and by stage 5 you're already in here working.
+  // The song loads from the service, not the build-time catalog. While
+  // the alignment is still landing (409) this polls until the song is
+  // ready; the composer shows what it's waiting on.
+  const [jobSongState, setJobSongState] = useState<
+    "idle" | "loading" | "ready" | "error"
+  >("idle");
+  const [jobSongError, setJobSongError] = useState<string | null>(null);
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const q = new URLSearchParams(window.location.search);
+    const jobId = q.get("job");
+    if (!jobId) return;
+    let cancelled = false;
+    let timer: ReturnType<typeof setInterval> | null = null;
+    setJobSongState("loading");
+    const attempt = async (): Promise<boolean> => {
+      try {
+        const s = await fetchServiceSong(jobId);
+        if (cancelled) return true;
+        setExtraSongs((prev) => [
+          s,
+          ...prev.filter((x) => x.id !== s.id),
+        ]);
+        changeSong(s.id);
+        setMode("playbook");
+        setTab("playbook");
+        setJobSongState("ready");
+        setJobSongError(null);
+        return true;
+      } catch (err) {
+        if (cancelled) return true;
+        const status = (err as Error & { status?: number }).status;
+        if (status === 409) return false; // not ready yet: keep polling
+        setJobSongState("error");
+        setJobSongError(
+          `couldn't load that upload: ${(err as Error).message}`,
+        );
+        return true;
+      }
+    };
+    void attempt().then((done) => {
+      if (cancelled || done) return;
+      timer = setInterval(() => {
+        void attempt().then((ok) => {
+          if (ok && timer) {
+            clearInterval(timer);
+            timer = null;
+          }
+        });
+      }, 5000);
+    });
+    return () => {
+      cancelled = true;
+      if (timer) clearInterval(timer);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // -- refined timings (timeline stage 6) --------------------------------------
+  // While a service song with original timings is loaded, the refined
+  // (WhisperX) timings land in the background — the composer polls the
+  // service and, when they arrive, offers the swap. Entries are
+  // line-indexed, so they survive: only their stored start/end seconds
+  // move with the refined line times.
+  const [refinedSong, setRefinedSong] = useState<Song | null>(null);
+  useEffect(() => {
+    if (!song.serviceJobId || song.timingsKind !== "original") return;
+    const jobId = song.serviceJobId;
+    let cancelled = false;
+    const check = async () => {
+      try {
+        const s = await fetchServiceSong(jobId);
+        if (cancelled) return;
+        if (s.timingsKind === "aligned") setRefinedSong(s);
+      } catch {
+        // 409 or a blip: try again next round, never surface
+      }
+    };
+    const timer = setInterval(() => {
+      void check();
+    }, 15000);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [song.serviceJobId, song.timingsKind]);
+  const useRefinedTimings = () => {
+    if (!refinedSong) return;
+    const fresh = refinedSong;
+    setExtraSongs((prev) =>
+      prev.map((s) => (s.id === fresh.id ? fresh : s)),
+    );
+    setEntries((prev) =>
+      prev.map((e) => {
+        const first = fresh.lines[e.startLine];
+        const last = fresh.lines[e.endLine];
+        return first && last
+          ? { ...e, start: first.start, end: last.end }
+          : e;
+      }),
+    );
+    setRefinedSong(null);
+  };
+
   // -- saved playbooks -------------------------------------------------------
   const savedPlaybooks = useQuery({
     queryKey: ["playbooks"],
@@ -3551,31 +3901,53 @@ export function App() {
     try {
       const parsed = JSON.parse(row.spec) as PlaybookSpec;
       if (!parsed || !Array.isArray(parsed.entries)) throw new Error("bad spec");
-      const target = SONGS.find((s) => s.id === row.song_id);
+      const apply = () => {
+        setSongId(row.song_id);
+        setEntries(
+          parsed.entries.map((e) => ({ ...e, spec: normalizeSpec(e.spec) })),
+        );
+        setPlaybookName(row.name);
+        setLoadedPlaybookId(row.id);
+        setEditingEntryId(null);
+        setSelectedEntryId(null);
+        setExpandedEntryIds([]);
+        setLoopRange(null);
+        setPbError(null);
+        clearStageViewport();
+        timeRef.current = 0;
+        phraseRef.current = -1;
+        setPhraseIdx(-1);
+        curLineRef.current = -1;
+        setCurLine(-1);
+        activeEntryRef.current = null;
+        setActiveEntryId(null);
+        setPlaying(true);
+      };
+      const target = allSongs.find((s) => s.id === row.song_id);
       if (!target) {
+        if (row.song_id.startsWith("job:")) {
+          // A playbook saved for a service upload: its song isn't in
+          // the catalog — fetch it from the service, then load.
+          const jobId = row.song_id.slice(4);
+          void fetchServiceSong(jobId).then(
+            (s) => {
+              setExtraSongs((prev) => [
+                s,
+                ...prev.filter((x) => x.id !== s.id),
+              ]);
+              apply();
+            },
+            () =>
+              setPbError(
+                "That playbook's song is an upload the service can't load right now.",
+              ),
+          );
+          return;
+        }
         setPbError("That playbook's song has no timings in the catalog yet.");
         return;
       }
-      setSongId(row.song_id);
-      setEntries(
-        parsed.entries.map((e) => ({ ...e, spec: normalizeSpec(e.spec) })),
-      );
-      setPlaybookName(row.name);
-      setLoadedPlaybookId(row.id);
-      setEditingEntryId(null);
-      setSelectedEntryId(null);
-      setExpandedEntryIds([]);
-      setLoopRange(null);
-      setPbError(null);
-      clearStageViewport();
-      timeRef.current = 0;
-      phraseRef.current = -1;
-      setPhraseIdx(-1);
-      curLineRef.current = -1;
-      setCurLine(-1);
-      activeEntryRef.current = null;
-      setActiveEntryId(null);
-      setPlaying(true);
+      apply();
     } catch {
       setPbError("That saved playbook couldn't be read.");
     }
@@ -3875,10 +4247,27 @@ export function App() {
   // strategy file in a tab. `use`s resolve against the whole
   // workspace — the file's own blocks plus every other open file —
   // before the saved store and the system library.
-  const loadDslFrom = (tabId: string) => {
+  const loadDslFrom = (
+    tabId: string,
+    textOverride?: string,
+    songOverride?: Song | null,
+  ) => {
     let check: DslCheck;
     if (tabId === "main") {
-      check = dslCheck;
+      // A builder draft (or any explicit text) compiles from the
+      // given text instead of the editor's draft — same check, same
+      // load, so a draft goes through the exact path pressing Load
+      // would take.
+      check =
+        textOverride !== undefined
+          ? checkTabText(
+              textOverride,
+              ideFiles.map((f) => ({
+                label: fileLabel(f.text, "a strategy file"),
+                text: f.text,
+              })),
+            )
+          : dslCheck;
     } else {
       const file = ideFiles.find((f) => f.id === tabId);
       if (!file) return;
@@ -3911,7 +4300,10 @@ export function App() {
         `Loaded strategy “${parsed.name}” onto the stage — ${parsed.spec.moves.length} moves, ${parsed.spec.directives.length} directives, ${parsed.spec.groups.length} groups.`,
       );
     } else {
-      const target = findSongForDsl(parsed.songName);
+      // A builder draft applies to the song it was written for, which
+      // may be a ?job= upload the catalog lookup can't see — the
+      // caller passes it in, and the lookup is the fallback.
+      const target = songOverride ?? findSongForDsl(parsed.songName);
       if (!target) {
         setDslNotice(null);
         setDslWarnings([
@@ -4022,6 +4414,116 @@ export function App() {
 
   /** Compiles the file in the active IDE tab. */
   const loadDsl = () => loadDslFrom(activeIdeTab);
+
+  // -- builder chat: send + apply ------------------------------------------
+  // Sends the message plus the song context to POST /builder/chat.
+  // A ?job= upload goes by job id (the service looks the lyrics and
+  // pace up from its own job data); a catalog song goes inline
+  // (lyrics + per-line pace, computed here from the timed lines —
+  // never raw word timestamps). The history rides along every time;
+  // the endpoint stays stateless.
+  const sendBuilderMessage = async () => {
+    const text = builderInput.trim();
+    if (!text || builderBusy) return;
+    const nextMsgs: BuilderChatMsg[] = [
+      ...builderMsgs,
+      { role: "user", content: text },
+    ];
+    setBuilderMsgs(nextMsgs);
+    setBuilderInput("");
+    setBuilderBusy(true);
+    setBuilderError(null);
+    try {
+      const body: Record<string, unknown> = {
+        messages: nextMsgs.slice(-20),
+      };
+      if (song.serviceJobId) {
+        body.job_id = song.serviceJobId;
+      } else {
+        body.song = {
+          id: song.id,
+          title: song.title,
+          lines: song.lines.map((l, i) => {
+            const duration = Math.max(l.end - l.start, 0.05);
+            const words =
+              l.words?.length ??
+              l.text.split(/\s+/).filter(Boolean).length;
+            return {
+              n: i + 1,
+              text: l.text,
+              start: l.start,
+              end: l.end,
+              duration_s: Math.round(duration * 100) / 100,
+              words,
+              wps: Math.round((words / duration) * 100) / 100,
+            };
+          }),
+        };
+      }
+      const res = await fetch(`${serviceBase()}/builder/chat`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      let data: {
+        reply?: string;
+        draft_dsl?: string;
+        valid?: boolean;
+        errors?: string[];
+        warnings?: string[];
+        model?: string;
+        attempts?: number;
+        detail?: string;
+      };
+      try {
+        data = (await res.json()) as typeof data;
+      } catch {
+        throw new Error(`builder error: ${res.status} ${res.statusText}`);
+      }
+      if (!res.ok) {
+        throw new Error(
+          typeof data.detail === "string"
+            ? data.detail
+            : `builder error: ${res.status}`,
+        );
+      }
+      setBuilderMsgs([
+        ...nextMsgs,
+        { role: "assistant", content: data.reply ?? "here's a draft." },
+      ]);
+      if (data.draft_dsl) {
+        setBuilderDraft({
+          dsl: data.draft_dsl,
+          valid: !!data.valid,
+          errors: data.errors ?? [],
+          warnings: data.warnings ?? [],
+          model: data.model ?? "",
+          attempts: data.attempts ?? 0,
+          applied: false,
+        });
+        setBuilderDraftOpen(false);
+      } else {
+        setBuilderDraft(null);
+      }
+    } catch (e) {
+      setBuilderError(
+        e instanceof Error
+          ? e.message
+          : "the builder couldn't be reached — try again in a bit.",
+      );
+    } finally {
+      setBuilderBusy(false);
+    }
+  };
+
+  // Loads the latest draft onto the stage through the exact path
+  // pressing Load would take — same parse, same use resolution,
+  // same section conflicts. Replaces the current sections.
+  const applyBuilderDraft = () => {
+    if (!builderDraft || !builderDraft.valid) return;
+    loadDslFrom("main", builderDraft.dsl, song);
+    setBuilderDraft({ ...builderDraft, applied: true });
+  };
 
   // Every strategy name the workspace already registers: strategy
   // blocks defined in any open file plus every name a `use`
@@ -4242,6 +4744,10 @@ export function App() {
         className="pointer-events-none fixed right-0 bottom-0 z-0 h-[2px] w-[2px] overflow-hidden opacity-0"
       >
         <div ref={ytMountRef} />
+        {/* A service upload's audio: hidden, like the YouTube embed.
+            The transport drives it and, while it plays, its current
+            time is the playhead's clock. */}
+        <audio ref={audioElRef} preload="auto" />
       </div>
       <main
         className={
@@ -4692,15 +5198,23 @@ export function App() {
           />
           {mode === "playbook" ? (
             <p className="mt-1.5 font-mono text-xs text-[var(--dim)]">
-              {!song.youtubeId
-                ? "♪ no YouTube video for this song — the preview runs on a silent clock"
-                : audioStatus === "ready"
-                  ? "♪ song audio: YouTube, hidden embed — play / pause / seek drive the video and the stage clock follows the audio"
+              {song.audioUrl
+                ? audioStatus === "ready"
+                  ? "♪ song audio: your upload — play / pause / seek drive the audio and the stage clock follows it"
                   : audioStatus === "loading"
-                    ? "♪ song audio: loading the hidden YouTube embed…"
+                    ? "♪ song audio: loading your upload…"
                     : audioStatus === "error"
-                      ? "♪ song audio: the YouTube embed couldn't load — the preview runs on a silent clock"
-                      : "♪ song audio: YouTube, hidden embed"}
+                      ? "♪ song audio: your upload couldn't load — the preview runs on a silent clock"
+                      : "♪ song audio: your upload"
+                : !song.youtubeId
+                  ? "♪ no YouTube video for this song — the preview runs on a silent clock"
+                  : audioStatus === "ready"
+                    ? "♪ song audio: YouTube, hidden embed — play / pause / seek drive the video and the stage clock follows the audio"
+                    : audioStatus === "loading"
+                      ? "♪ song audio: loading the hidden YouTube embed…"
+                      : audioStatus === "error"
+                        ? "♪ song audio: the YouTube embed couldn't load — the preview runs on a silent clock"
+                        : "♪ song audio: YouTube, hidden embed"}
             </p>
           ) : null}
         </section>
@@ -4910,12 +5424,21 @@ export function App() {
                   onChange={(e) => changeSong(e.target.value)}
                   className="min-w-0 flex-1 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] px-3 py-2 font-mono text-sm"
                 >
-                  {SONGS.map((s) => (
+                  {pickerSongs.map((s) => (
                     <option key={s.id} value={s.id}>
                       {s.title} — {fmtClock(s.duration)} · {s.lines.length} lines
+                      {s.serviceJobId ? " · upload" : ""}
                     </option>
                   ))}
                 </select>
+                <button
+                  type="button"
+                  onClick={() => toggleMySongs(!mySongsRevealed)}
+                  aria-pressed={mySongsRevealed}
+                  className="rounded-[var(--radius)] border border-[var(--border)] px-3 py-2 font-mono text-sm"
+                >
+                  {mySongsRevealed ? "hide my songs" : "show my songs"}
+                </button>
                 {song.youtubeId ? (
                   <a
                     href={`https://www.youtube.com/watch?v=${song.youtubeId}`}
@@ -4927,11 +5450,48 @@ export function App() {
                   </a>
                 ) : null}
               </div>
+              {!mySongsRevealed ? (
+                <p className="mt-1 text-xs text-[var(--dim)]">
+                  my songs are hidden from the default view — reveal them
+                  to pick one of oz&apos;s songs to compose for.
+                </p>
+              ) : null}
+              {jobSongState === "loading" ? (
+                <p className="mt-2 font-mono text-xs text-[var(--accent)]">
+                  loading your upload — lining up the lyrics…
+                </p>
+              ) : null}
+              {jobSongState === "error" && jobSongError ? (
+                <p role="alert" className="mt-2 font-mono text-xs text-red-500">
+                  {jobSongError}
+                </p>
+              ) : null}
+              {refinedSong && refinedSong.id === song.id ? (
+                <div className="mt-2 flex flex-wrap items-center gap-2 rounded-[var(--radius)] border border-[var(--accent)] px-3 py-2">
+                  <p className="flex-1 font-mono text-xs">
+                    refined timings are available — whisperx re-timed the
+                    words more precisely while you were working. your
+                    sections stay where they are; only the word times move.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={useRefinedTimings}
+                    className="rounded-[var(--radius)] bg-[var(--accent)] px-3 py-1.5 font-mono text-xs font-bold text-black"
+                  >
+                    use refined timings
+                  </button>
+                </div>
+              ) : null}
               <p className="mt-1 text-xs text-[var(--dim)]">
                 Timings come from the lyric-video pipeline (word-level whisper
                 timings). Lines are grouped into phrases by the 1.5s gap rule
                 {song.id === "23333fa3-9da4-46fd-9cf7-4a239abc7ff2"
                   ? "; demo_song's lines are its hand-checked alignment"
+                  : ""}
+                {song.serviceJobId
+                  ? song.timingsKind === "aligned"
+                    ? "; this upload's timings are the refined ones (whisperx)"
+                    : "; this upload's timings are the originals — the refined ones arrive in the background"
                   : ""}
                 . The stage shows only as much text as the “stage shows”
                 control asks for — a scene of a few lines by default, not
@@ -5562,6 +6122,99 @@ export function App() {
                 <p role="alert" className="mt-2 text-sm text-red-500">
                   {pbError}
                 </p>
+              ) : null}
+            </section>
+
+            <section aria-label="Builder chat" className="mt-6">
+              <h2 className="font-mono text-xs tracking-widest text-[var(--dim)] uppercase">
+                Builder — describe the vibe, get a playbook
+              </h2>
+              <p className="mt-1 text-sm text-[var(--dim)]">
+                Talk through the playbook for {song.title} — the builder
+                drafts it, you apply it. Applying replaces the current
+                sections.
+              </p>
+              {builderMsgs.length > 0 ? (
+                <div className="mt-2 max-h-64 space-y-2 overflow-auto rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] px-3 py-2">
+                  {builderMsgs.map((m, i) => (
+                    <div key={i} className="font-mono text-sm">
+                      <span className="text-[var(--dim)]">
+                        {m.role === "user" ? "you" : "builder"}:{" "}
+                      </span>
+                      <span className="whitespace-pre-wrap break-words">
+                        {m.content}
+                      </span>
+                    </div>
+                  ))}
+                  {builderBusy ? (
+                    <div className="font-mono text-sm text-[var(--dim)]">
+                      builder: thinking…
+                    </div>
+                  ) : null}
+                </div>
+              ) : null}
+              <div className="mt-2 flex gap-2">
+                <input
+                  type="text"
+                  value={builderInput}
+                  onChange={(e) => setBuilderInput(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") sendBuilderMessage();
+                  }}
+                  placeholder="e.g. slow fade for the opening, slam the last line"
+                  aria-label="Message the builder"
+                  disabled={builderBusy}
+                  className="min-w-0 flex-1 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--bg)] px-3 py-2 font-mono text-sm disabled:opacity-40"
+                />
+                <button
+                  type="button"
+                  onClick={sendBuilderMessage}
+                  disabled={builderBusy || builderInput.trim() === ""}
+                  className="rounded-[var(--radius)] bg-[var(--accent)] px-4 py-2 font-mono text-sm font-bold text-black disabled:cursor-not-allowed disabled:opacity-40"
+                >
+                  {builderBusy ? "Thinking…" : "Send"}
+                </button>
+              </div>
+              {builderError ? (
+                <p role="alert" className="mt-2 text-sm text-red-500">
+                  {builderError}
+                </p>
+              ) : null}
+              {builderDraft ? (
+                <div className="mt-3 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] px-3 py-2">
+                  <p className="font-mono text-sm">
+                    {builderDraft.valid
+                      ? `Draft ready — valid, from ${builderDraft.model}, ${builderDraft.attempts} attempt${builderDraft.attempts === 1 ? "" : "s"}.`
+                      : `Draft not valid: ${builderDraft.errors.join("; ")}`}
+                  </p>
+                  {builderDraft.warnings.length > 0 ? (
+                    <p className="mt-1 font-mono text-xs text-[var(--dim)]">
+                      warnings: {builderDraft.warnings.join("; ")}
+                    </p>
+                  ) : null}
+                  <div className="mt-2 flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      onClick={applyBuilderDraft}
+                      disabled={!builderDraft.valid || builderDraft.applied}
+                      className="rounded-[var(--radius)] bg-[var(--accent)] px-4 py-2 font-mono text-sm font-bold text-black disabled:cursor-not-allowed disabled:opacity-40"
+                    >
+                      {builderDraft.applied ? "Applied" : "Apply to playbook"}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setBuilderDraftOpen((o) => !o)}
+                      className="rounded-[var(--radius)] border border-[var(--border)] px-3 py-2 font-mono text-sm"
+                    >
+                      {builderDraftOpen ? "Hide the DSL" : "Show the DSL"}
+                    </button>
+                  </div>
+                  {builderDraftOpen ? (
+                    <pre className="mt-2 max-h-64 overflow-auto rounded-[var(--radius)] bg-[var(--bg)] px-3 py-2 font-mono text-xs whitespace-pre-wrap break-words">
+                      {builderDraft.dsl}
+                    </pre>
+                  ) : null}
+                </div>
               ) : null}
             </section>
 
